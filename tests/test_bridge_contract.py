@@ -5,18 +5,23 @@
 - 群名、昵称要按需查询，因为 Native 消息不带 groupName，历史消息也不带 senderName；
 - 群管理写操作必须带幂等键，且要等到 remoteOutcome 为 accepted；
 - 工具返回给模型的内容要精简，不能夹带 coverage 等内部元数据；
-- 事件游标读不到事件时要回到窗口起点，否则适配器会静默空转；
+- 有效游标断线后续传，过期或超出窗口末尾的游标从最新位置恢复；
 - 群名未知时必须留空，不能拿 chatroom ID 冒充，否则会污染宿主聊天流名称；
 - 入站消息要带 platform_io_target_* 字段，否则宿主无法主动发起会话；
 - 积压的旧消息不应触发回复，@全体成员与多段发送失败都要如实反馈。
 """
 
 from typing import Any, Dict, List
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import asyncio
+import json
 import os
 import sys
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
@@ -238,87 +243,80 @@ def test_inbound_uses_sender_name_and_quote_author() -> None:
     assert message["raw_message"][1] == {"type": "text", "data": "在的"}
 
 
-def test_cursor_probe_detects_empty_stream() -> None:
-    """游标读不到事件时要判定为越界并回到窗口起点。"""
+@pytest.mark.parametrize(
+    ("saved", "expired_response", "expected_streams"),
+    [
+        pytest.param("0", None, ["0", "1"], id="first-connect-then-resume"),
+        pytest.param("75", None, ["75", "76"], id="resume-with-backlog"),
+        pytest.param("100", None, ["100"], id="resume-at-tail"),
+        pytest.param("5000", None, ["100"], id="checkpoint-ahead-of-tail"),
+        pytest.param("0", "http", ["0", "100"], id="expired-on-first-connect"),
+        pytest.param("12", "sse", ["12", "100"], id="expired-during-stream"),
+    ],
+)
+def test_event_stream_reconnect(tmp_path, saved, expired_response, expected_streams):
+    async def run():
+        instance = _plugin()
+        store = plugin_module.StateStore(tmp_path / "events.sqlite3")
+        store.advance(saved)
+        instance._store = store
+        instance.ctx.gateway.update_state = AsyncMock(return_value=True)
+        instance._native.reconnect_delay_seconds = 0
+        instance._native.load_token.return_value = "test"
+        streams = []
+        page_queries = []
+        retry_checkpoints = []
 
-    class CursorClient:
-        def __init__(self, reachable: set) -> None:
-            self.reachable = reachable
+        async def account(request):
+            return web.json_response({"id": "acct", "authenticated": True, "connection": "online"})
 
-        async def cursor_has_events(self, after: str) -> bool:
-            return after in self.reachable
+        async def status(request):
+            return web.json_response({"serverId": "server"})
 
-        async def window_end_cursor(self) -> None:
-            # 读不到窗口上界时只能退回起点。
-            return None
+        async def newest(request):
+            page_queries.append(dict(request.query))
+            if expired_response and streams:
+                retry_checkpoints.append(store.cursor)
+                if len(retry_checkpoints) == 1:
+                    # Malformed recovery response must preserve the checkpoint for retry.
+                    return web.json_response({})
+            return web.json_response({"nextCursor": "100"})
 
-    store = Mock()
-    store.cursor = "9999"
-    resets: List[str] = []
-    store.advance_reset = resets.append
+        async def stream(request):
+            after = request.query["after"]
+            streams.append((after, request.headers.get("Last-Event-ID")))
+            if len(streams) == 1 and expired_response:
+                error = {"error": {"code": "event_cursor_expired"}}
+                if expired_response == "http":
+                    return web.json_response(error, status=410)
+                frame = f"event: error\ndata: {json.dumps(error)}\n\n"
+            else:
+                cursor = str(int(after) + 1)
+                event = {"cursor": cursor, "kind": "account.push", "data": {}}
+                frame = f"id: {cursor}\ndata: {json.dumps(event)}\n\n"
+            if len(streams) >= len(expected_streams):
+                instance._stopping = True
+            return web.Response(text=frame, content_type="text/event-stream")
 
-    instance = _plugin()
-    asyncio.run(instance._ensure_cursor_in_window(CursorClient({"0"}), store))
-    assert resets == ["0"]
+        app = web.Application()
+        app.router.add_get("/v1/accounts/acct", account)
+        app.router.add_get("/v1/status", status)
+        app.router.add_get("/v1/accounts/acct/events", newest)
+        app.router.add_get("/v1/accounts/acct/events/stream", stream)
+        try:
+            async with TestServer(app) as server:
+                instance._native.api_url = str(server.make_url("/v1"))
+                await asyncio.wait_for(instance._run(), timeout=5)
+            assert streams == [(cursor, cursor) for cursor in expected_streams]
+            assert store.cursor == str(int(expected_streams[-1]) + 1)
+            assert page_queries
+            assert all(query == {"newest": "true", "limit": "1"} for query in page_queries)
+            if expired_response:
+                assert retry_checkpoints == [saved, saved]
+        finally:
+            store.close()
 
-
-def test_cursor_reset_jumps_to_window_end_when_readable() -> None:
-    """能确定窗口末尾且该处有事件时，直接跳过去而不是重放整个窗口。"""
-
-    class CursorClient:
-        async def cursor_has_events(self, after: str) -> bool:
-            # 起点和窗口末尾都能读到事件；旧游标 9999 读不到。
-            return after in {"0", "5000"}
-
-        async def window_end_cursor(self) -> int:
-            return 5000
-
-    store = Mock()
-    store.cursor = "9999"
-    resets: List[str] = []
-    store.advance_reset = resets.append
-
-    instance = _plugin()
-    asyncio.run(instance._ensure_cursor_in_window(CursorClient(), store))
-    assert resets == ["5000"]
-
-
-def test_cursor_reset_falls_back_when_window_end_is_stale() -> None:
-    """窗口末尾仍读不到事件时，必须退回起点，否则会反复重置。"""
-
-    class CursorClient:
-        async def cursor_has_events(self, after: str) -> bool:
-            return after == "0"
-
-        async def window_end_cursor(self) -> int:
-            # 落后于真实上界：这个位置同样读不到事件。
-            return 5000
-
-    store = Mock()
-    store.cursor = "9999"
-    resets: List[str] = []
-    store.advance_reset = resets.append
-
-    instance = _plugin()
-    asyncio.run(instance._ensure_cursor_in_window(CursorClient(), store))
-    assert resets == ["0"]
-
-
-def test_cursor_probe_keeps_valid_cursor() -> None:
-    """游标仍能读到事件时不得重置，否则会重复处理。"""
-
-    class CursorClient:
-        async def cursor_has_events(self, after: str) -> bool:
-            return True
-
-    store = Mock()
-    store.cursor = "9999"
-    resets: List[str] = []
-    store.advance_reset = resets.append
-
-    instance = _plugin()
-    asyncio.run(instance._ensure_cursor_in_window(CursorClient(), store))
-    assert resets == []
+    asyncio.run(run())
 
 
 def test_group_name_never_falls_back_to_thread_id() -> None:

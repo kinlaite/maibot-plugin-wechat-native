@@ -490,6 +490,7 @@ class WeChatNativePlugin(MaiBotPlugin):
             return
         store = self._require_store()
         delay = native.reconnect_delay_seconds
+        cursor_expired = False
         logger.info("WeChat Native 开始接收事件: cursor=%s", store.cursor)
         try:
             client = NativeClient(native.api_url, native.account_id, native.load_token())
@@ -505,8 +506,13 @@ class WeChatNativePlugin(MaiBotPlugin):
                     self._self_id = str(account.get("ownUsername") or native.account_id)
                     await self._bind_server_identity(client, store)
                     await self._refresh_account_state()
-                    await self._guard_cursor(client, store)
-                    await self._ensure_cursor_in_window(client, store)
+                    current = store.cursor
+                    if cursor_expired or current != "0":
+                        latest = await client.window_end_cursor()
+                        if cursor_expired or cursor_number(current) > cursor_number(latest):
+                            store.advance_reset(latest)
+                            logger.warning("微信事件游标已从 %s 重置到窗口末尾 %s", current, latest)
+                        cursor_expired = False
                     async for event in client.events(store.cursor):
                         await self._process_event(event, store)
                         delay = native.reconnect_delay_seconds
@@ -523,12 +529,10 @@ class WeChatNativePlugin(MaiBotPlugin):
                             error.status,
                             error.code,
                         )
-                    elif error.status == 410:
-                        # 事件日志被服务端重置后旧游标永久失效，必须回到最新位置，
-                        # 否则会一直卡在同一个 410 上再也收不到消息。
-                        await self._reset_cursor(client, store)
-                        await self._set_ready(False, "事件游标已过期，已重置到最新位置")
-                        logger.warning("WeChat Native 事件游标过期，已重置到最新位置")
+                    elif error.status == 410 and error.code == "event_cursor_expired":
+                        cursor_expired = True
+                        await self._set_ready(False, "事件游标已过期，等待从最新位置重连")
+                        logger.warning("WeChat Native 事件游标 %s 已过期", store.cursor)
                     else:
                         await self._set_ready(False, f"Native 暂时不可达（HTTP {error.status}），等待重连")
                         logger.warning("WeChat Native 暂时不可达，将重连（HTTP %s）", error.status)
@@ -582,72 +586,6 @@ class WeChatNativePlugin(MaiBotPlugin):
             logger.warning("Native 服务端身份已变化，重置事件游标: %s", error)
             store.advance_reset("0")
             store.rebind_server(server_id)
-
-    async def _guard_cursor(self, client: NativeClient, store: StateStore) -> None:
-        """确认保存的事件游标仍可订阅。
-
-        Native 的事件流是滚动窗口，游标失效时会返回 410。
-        这里只做一次探测，避免带着失效游标进入订阅后静默空转。
-
-        Args:
-            client: 已连接的 Native 客户端。
-            store: 状态存储。
-
-        Raises:
-            NativeAPIError: 游标已失效（410）时向上抛出，由外层重置游标。
-        """
-
-        await client.events_probe(store.cursor)
-
-    async def _ensure_cursor_in_window(self, client: NativeClient, store: StateStore) -> None:
-        """确认保存的游标仍能读到事件。
-
-        Native 的事件流是滚动窗口：游标远大于窗口上界时不会返回 410，
-        而是直接给出一条都读不到的空流，导致适配器静默收不到任何消息。
-
-        注意不能用“窗口最大游标”判断越界：``after=0`` 只会按顺序推送，
-        短时间读取到的最大游标远小于真实上界，据此判断会误判。
-
-        Args:
-            client: 已连接的 Native 客户端。
-            store: 状态存储。
-        """
-
-        if await client.cursor_has_events(store.cursor):
-            return
-        if not await client.cursor_has_events("0"):
-            # 服务端本身没有事件可读，不是游标问题。
-            return
-        current = store.cursor
-        # 游标失效时跳到窗口末尾，避免把整个窗口的历史事件重放一遍。
-        # 末尾位置用二分探测得到，且必须确认它真的能读到事件。
-        latest = await client.window_end_cursor()
-        if latest is not None and await client.cursor_has_events(str(latest)):
-            logger.warning("微信事件游标 %s 已读不到事件，重置到窗口末尾 %s", current, latest)
-            store.advance_reset(str(latest))
-            return
-        logger.warning("微信事件游标 %s 已读不到事件，回到事件窗口起点", current)
-        store.advance_reset("0")
-
-    async def _reset_cursor(self, client: NativeClient, store: StateStore) -> None:
-        """把失效的游标重置到服务端当前最新位置。
-
-        Native 的事件日志被重置后旧游标永久失效，继续使用只会反复得到 410。
-        窗口末尾由二分探测得到：``latest_cursor`` 只读开头一小段，
-        直接用它重置会让游标倒退，触发大量历史事件重放。
-
-        Args:
-            client: 已连接的 Native 客户端。
-            store: 状态存储。
-        """
-
-        latest = await client.window_end_cursor()
-        if latest is not None and await client.cursor_has_events(str(latest)):
-            store.advance_reset(str(latest))
-            logger.warning("微信事件游标已重置到窗口末尾 %s", latest)
-            return
-        store.advance_reset("0")
-        logger.warning("微信事件游标已重置到窗口起点")
 
     async def _process_event(self, event: Dict[str, Any], store: StateStore) -> None:
         """处理单条 Native 事件并推进游标。
