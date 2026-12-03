@@ -4,7 +4,7 @@
 """
 
 from typing import Any, Dict, List
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import base64
 import hashlib
@@ -12,6 +12,7 @@ import os
 import sys
 from datetime import datetime, timezone
 
+import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
@@ -441,6 +442,61 @@ def test_outbound_refuses_when_not_ready(tmp_path) -> None:
         )
     )
     assert result["success"] is False
+
+
+def test_outbound_sends_mention_spacing_with_body(tmp_path) -> None:
+    """宿主在 @ 后插入的空格组件应与正文一起发送。"""
+    store = plugin_module.StateStore(tmp_path / "state.db")
+    client = FakeClient()
+    instance = _build(store, FakeGateway(), client, _config())
+    message = {
+        "platform": "wechat_native",
+        "account_id": "acct",
+        "message_info": {"group_info": {"group_id": "12345@chatroom"}},
+        "raw_message": [
+            {"type": "at", "data": {"target_user_id": "wxid_member"}},
+            {"type": "text", "data": " "},
+            {"type": "text", "data": "你好"},
+        ],
+    }
+    result = plugin_module.asyncio.run(instance.send_to_platform(message))
+    assert result["success"] is True
+    sends = [call for call in client.calls if call[0] == "text"]
+    assert sends == [("text", "12345@chatroom", " 你好", {"userIds": ["wxid_member"]}, None)]
+
+
+@pytest.mark.parametrize("with_spacing", [False, True])
+def test_outbound_mention_then_image_uses_native_text_validation(tmp_path, with_spacing) -> None:
+    store = plugin_module.StateStore(tmp_path / "state.db")
+    client = plugin_module.NativeClient("http://127.0.0.1:6174/v1", "acct", "token")
+    client._session = Mock(closed=False)
+    client._submit_send = AsyncMock(return_value={
+        "id": "send-1", "accountId": "acct", "destination": "12345@chatroom",
+        "localMessageId": "msg_native_1", "state": "accepted",
+    })
+    client.send_image = AsyncMock(return_value={"localMessageId": "msg_native_2"})
+    transport = Mock()
+    transport.attach_mock(client._submit_send, "text")
+    transport.attach_mock(client.send_image, "image")
+    instance = _build(store, FakeGateway(), client, _config())
+    image = b"\x89PNG\r\n\x1a\n" + b"0" * 32
+    segments = [{"type": "at", "data": {"target_user_id": "wxid_member"}}]
+    if with_spacing:
+        segments.append({"type": "text", "data": " "})
+    segments.append({"type": "image", "binary_data_base64": base64.b64encode(image).decode()})
+    message = {
+        "platform": "wechat_native", "account_id": "acct",
+        "message_info": {"group_info": {"group_id": "12345@chatroom"}},
+        "raw_message": segments,
+    }
+    result = plugin_module.asyncio.run(instance.send_to_platform(message))
+    assert result["success"] is True
+    assert result["external_message_id"] == "msg_native_2"
+    assert [entry[0] for entry in transport.mock_calls] == ["text", "image"]
+    assert client._submit_send.await_args.args[0] == {
+        "threadId": "12345@chatroom", "text": " ", "mentions": {"userIds": ["wxid_member"]},
+    }
+    assert client.send_image.await_args.args[:3] == ("12345@chatroom", image, "image/png")
 
 
 class ComposedNameClient:

@@ -157,6 +157,112 @@ def test_outbound_rejects_group_when_disabled() -> None:
         outbound(message, allow_group=False, max_image_bytes=1024)
 
 
+@pytest.mark.parametrize("texts", [[" ", "你好"], ["你好", " ", "世界", "\n", "再见"], ["", "正文", " "]])
+def test_outbound_combines_text_components(texts) -> None:
+    message = {
+        "message_info": {"group_info": {"group_id": "12345@chatroom"}},
+        "raw_message": [{"type": "text", "data": text} for text in texts],
+    }
+    _, parts, _, _ = outbound(message, allow_group=True, max_image_bytes=1024)
+    assert parts == [("text", "".join(texts))]
+
+
+def test_outbound_mentions_and_quote_do_not_split_text() -> None:
+    message = {
+        "message_info": {"group_info": {"group_id": "12345@chatroom"}},
+        "raw_message": [
+            {"type": "text", "data": "你好"},
+            {"type": "at", "data": {"target_user_id": "wxid_member"}},
+            {"type": "text", "data": " "},
+            {"type": "reply", "data": {"target_message_id": "msg-2"}},
+            {"type": "text", "data": "世界"},
+        ],
+    }
+    _, parts, mentions, reply_id = outbound(message, allow_group=True, max_image_bytes=1024)
+    assert parts == [("text", "你好 世界")]
+    assert mentions == ["wxid_member"]
+    assert reply_id == "msg-2"
+
+
+@pytest.mark.parametrize("media_type", ["image", "emoji", "voice"])
+def test_outbound_media_separates_text_runs(media_type) -> None:
+    media = b"media-content"
+    message = {
+        "message_info": {"group_info": {"group_id": "12345@chatroom"}},
+        "raw_message": [
+            {"type": "text", "data": "前"},
+            {"type": "text", "data": "文 "},
+            {"type": media_type, "binary_data_base64": base64.b64encode(media).decode()},
+            {"type": "text", "data": "\n后"},
+            {"type": "text", "data": "文"},
+        ],
+    }
+    _, parts, _, _ = outbound(message, allow_group=True, max_image_bytes=1024)
+    assert parts == [("text", "前文 "), ("voice" if media_type == "voice" else "image", media), ("text", "\n后文")]
+
+
+def test_outbound_rejects_whitespace_only_message() -> None:
+    message = {
+        "message_info": {"group_info": {"group_id": "12345@chatroom"}},
+        "raw_message": [{"type": "text", "data": " \n"}, {"type": "text", "data": "\t"}],
+    }
+    with pytest.raises(ValueError, match="没有可发送的消息内容"):
+        outbound(message, allow_group=True, max_image_bytes=1024)
+
+
+@pytest.mark.parametrize("with_mention", [False, True])
+def test_outbound_media_with_optional_mention(with_mention) -> None:
+    message = {
+        "message_info": {"group_info": {"group_id": "12345@chatroom"}},
+        "raw_message": [
+            {"type": "text", "data": " "},
+            {"type": "image", "binary_data_base64": base64.b64encode(b"image-content").decode()},
+        ],
+    }
+    if with_mention:
+        message["raw_message"].insert(0, {"type": "at", "data": {"target_user_id": "wxid_member"}})
+    _, parts, mentions, _ = outbound(message, allow_group=True, max_image_bytes=1024)
+    expected = [("text", " ")] if with_mention else []
+    assert parts == [*expected, ("image", b"image-content")]
+    assert mentions == (["wxid_member"] if with_mention else [])
+
+
+@pytest.mark.parametrize("at_type", ["at", "at_all"])
+@pytest.mark.parametrize("whitespace", [None, "", " \n\t"])
+def test_outbound_standalone_mentions_have_text_carrier(at_type, whitespace) -> None:
+    message = {
+        "message_info": {"group_info": {"group_id": "12345@chatroom"}},
+        "raw_message": [{"type": at_type, "data": {"target_user_id": "wxid_member"}}],
+    }
+    if whitespace is not None:
+        message["raw_message"].append({"type": "text", "data": whitespace})
+    _, parts, mentions, _ = outbound(message, allow_group=True, max_image_bytes=1024)
+    assert parts == [("text", " ")]
+    assert mentions == (["all"] if at_type == "at_all" else ["wxid_member"])
+
+
+def test_outbound_private_mention_does_not_create_blank_message() -> None:
+    message = {
+        "message_info": {"additional_config": {"platform_io_target_user_id": "wxid_friend"}},
+        "raw_message": [{"type": "at", "data": {"target_user_id": "wxid_member"}}],
+    }
+    with pytest.raises(ValueError, match="没有可发送的消息内容"):
+        outbound(message, allow_group=True, max_image_bytes=1024)
+
+
+def test_outbound_media_quote_still_requires_visible_content() -> None:
+    message = {
+        "message_info": {"group_info": {"group_id": "12345@chatroom"}},
+        "raw_message": [
+            {"type": "reply", "data": {"target_message_id": "msg-2"}},
+            {"type": "text", "data": " "},
+            {"type": "image", "binary_data_base64": base64.b64encode(b"image-content").decode()},
+        ],
+    }
+    with pytest.raises(ValueError, match="Native 媒体接口不支持引用"):
+        outbound(message, allow_group=True, max_image_bytes=1024)
+
+
 def test_outbound_private_uses_target_user() -> None:
     message = {
         "platform": "wechat_native",
@@ -221,3 +327,24 @@ def test_outbound_splits_long_text_into_multiple_parts() -> None:
     assert len(parts) > 1
     assert all(kind == "text" for kind, _ in parts)
     assert "".join(content for _, content in parts) == "测" * 12000
+
+
+def test_outbound_splits_after_combining_text_components() -> None:
+    texts = ["测" * 4000, "\n", "😀" * 2000]
+    message = {
+        "message_info": {"group_info": {"group_id": "12345@chatroom"}},
+        "raw_message": [{"type": "text", "data": text} for text in texts],
+    }
+    _, parts, _, _ = outbound(message, allow_group=True, max_image_bytes=1024)
+    assert [content for _, content in parts] == _split_text("".join(texts))
+    assert "".join(content for _, content in parts) == "".join(texts)
+    assert all(content.strip() and len(content.encode("utf-8")) <= MAX_TEXT_BYTES for _, content in parts)
+
+
+def test_outbound_skips_whitespace_only_length_chunks() -> None:
+    message = {
+        "message_info": {"group_info": {"group_id": "12345@chatroom"}},
+        "raw_message": [{"type": "text", "data": "x" * MAX_TEXT_BYTES}, {"type": "text", "data": " \n"}],
+    }
+    _, parts, _, _ = outbound(message, allow_group=True, max_image_bytes=1024)
+    assert parts == [("text", "x" * MAX_TEXT_BYTES)]

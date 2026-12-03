@@ -2334,7 +2334,9 @@ class NativeClient:
     ):
         # 微信侧单条文本上限是 16 KiB，与是否引用无关：
         # 超过这个长度的消息 Native 会直接判失败，而不是截断。
-        if not text.strip():
+        # Native 会把 mentions 渲染成可见的 @昵称，允许它使用空白正文。
+        has_mentions = bool(mentions and (mentions.get("userIds") or mentions.get("all")))
+        if not text or (not text.strip() and not has_mentions):
             raise ValueError("文本不能为空")
         if len(text.encode("utf-8")) > MAX_TEXT_BYTES:
             raise ValueError(
